@@ -1,0 +1,14 @@
+name = "ecosystem-graph"
+main = "src/index.ts"
+compatibility_date = "2024-12-01"
+
+[vars]
+VERSION = "0.1.0"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "ecosystem-graph"
+database_id = "placeholder-create-on-deploy"
+
+[observability]
+enabled = true
