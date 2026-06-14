@@ -1,12 +1,20 @@
 /**
- * Ecosystem Graph — SuperInstance Crate Dependency Analyzer
+ * Ecosystem Graph — SuperInstance Crate Dependency & Concept Analyzer
  *
- * Maps the dependency graph across all SuperInstance crates.
- * Answers: What depends on X? What does X depend on? What's orphaned?
- *           What's the most depended-upon crate? Where are the clusters?
+ * Maps the dependency graph AND concept relationships across all SuperInstance crates.
+ * Answers: What depends on X? What's orphaned? What concepts connect?
+ *           What are the cross-pollination pairs? Where is the negative space?
  *
  * Conservation law: every edge in the graph = a coupling decision (γ + η = C).
  * High fan-in = high η (many dependents). High fan-out = high γ (many dependencies).
+ * Concept centroids computed from local GPU embeddings (BGE-small-en-v1.5).
+ *
+ * New endpoints (concept layer):
+ *   GET /concepts              — all 12 concept clusters with member counts
+ *   GET /concept/:name         — cluster details + sample members
+ *   GET /cross-pollination     — top unexpected concept-crossing connections
+ *   GET /frontier              — crates in negative space (frontier ideas)
+ *   POST /concepts/ingest      — bulk upload concept assignments
  */
 
 // ─── Types ────────────────────────────────────────────────────────────────
@@ -148,8 +156,27 @@ export default {
           status: 'ok',
           version: env.VERSION,
           service: 'ecosystem-graph',
+          endpoints: ['/init', '/ingest', '/crate/:name', '/top', '/orphans', '/stats', '/clusters', '/path', '/graph', '/concepts', '/concept/:name', '/cross-pollination', '/frontier', '/health'],
           timestamp: Date.now(),
         }, corsHeaders);
+      }
+
+      // Concept layer endpoints
+      if (path === '/concepts' && request.method === 'GET') {
+        return await handleConcepts(env, headers);
+      }
+      if (path.startsWith('/concept/') && request.method === 'GET') {
+        const conceptName = decodeURIComponent(path.slice('/concept/'.length));
+        return await handleConceptDetail(conceptName, env, headers);
+      }
+      if (path === '/cross-pollination' && request.method === 'GET') {
+        return await handleCrossPollination(env, headers);
+      }
+      if (path === '/frontier' && request.method === 'GET') {
+        return await handleFrontier(env, headers);
+      }
+      if (path === '/concepts/ingest' && request.method === 'POST') {
+        return await handleConceptIngest(request, env, headers);
       }
 
       // API docs
@@ -419,6 +446,10 @@ th { color: #58a6ff; }
 <tr><td class="method">GET</td><td><code>/clusters</code></td><td>Cluster analysis by prefix</td></tr>
 <tr><td class="method">GET</td><td><code>/path?from=X&to=Y</code></td><td>BFS dependency path</td></tr>
 <tr><td class="method">GET</td><td><code>/graph?limit=N</code></td><td>D3.js visualization data</td></tr>
+<tr><td class="method">GET</td><td><code>/concepts</code></td><td>All 12 concept clusters</td></tr>
+<tr><td class="method">GET</td><td><code>/concept/:name</code></td><td>Concept cluster detail + members</td></tr>
+<tr><td class="method">GET</td><td><code>/cross-pollination</code></td><td>Unexpected cross-cluster connections</td></tr>
+<tr><td class="method">GET</td><td><code>/frontier</code></td><td>Negative space — frontier ideas</td></tr>
 <tr><td class="method">GET</td><td><code>/health</code></td><td>Health check</td></tr>
 </table>
 
@@ -435,4 +466,107 @@ th { color: #58a6ff; }
 </body>
 </html>`;
   return new Response(html, { headers: { 'Content-Type': 'text/html', ...headers } });
+}
+
+// ─── Concept Layer Handlers ──────────────────────────────────────────────
+
+async function ensureConceptSchema(env: Env): Promise<void> {
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS concept_members (
+      concept TEXT NOT NULL,
+      crate_name TEXT NOT NULL,
+      PRIMARY KEY (concept, crate_name)
+    )`).run();
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS concept_centroids (
+      concept TEXT PRIMARY KEY,
+      member_count INTEGER NOT NULL,
+      centroid_vector TEXT
+    )`).run();
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS cross_pollination (
+      crate_a TEXT NOT NULL,
+      crate_b TEXT NOT NULL,
+      similarity REAL NOT NULL,
+      concepts_a TEXT,
+      concepts_b TEXT,
+      PRIMARY KEY (crate_a, crate_b)
+    )`).run();
+}
+
+async function handleConcepts(env: Env, headers: Record<string, string>): Promise<Response> {
+  await ensureConceptSchema(env);
+  const result = await env.DB.prepare(`
+    SELECT concept, COUNT(*) as count FROM concept_members GROUP BY concept ORDER BY count DESC`
+  ).all();
+  const concepts: Record<string, number> = {};
+  for (const row of result.results || []) {
+    concepts[(row as any).concept] = (row as any).count;
+  }
+  return json({ concepts, total: Object.keys(concepts).length }, headers);
+}
+
+async function handleConceptDetail(concept: string, env: Env, headers: Record<string, string>): Promise<Response> {
+  await ensureConceptSchema(env);
+  const members = await env.DB.prepare(`
+    SELECT crate_name FROM concept_members WHERE concept = ? ORDER BY crate_name LIMIT 50`
+  ).bind(concept).all();
+  const count = await env.DB.prepare(`
+    SELECT COUNT(*) as c FROM concept_members WHERE concept = ?`
+  ).bind(concept).first();
+  return json({
+    concept,
+    count: (count as any)?.c || 0,
+    members: (members.results || []).map((r: any) => r.crate_name),
+  }, headers);
+}
+
+async function handleCrossPollination(env: Env, headers: Record<string, string>): Promise<Response> {
+  await ensureConceptSchema(env);
+  const result = await env.DB.prepare(`
+    SELECT crate_a, crate_b, similarity, concepts_a, concepts_b
+    FROM cross_pollination ORDER BY similarity DESC LIMIT 20`
+  ).all();
+  return json({ cross_pollination: result.results || [] }, headers);
+}
+
+async function handleFrontier(env: Env, headers: Record<string, string>): Promise<Response> {
+  await ensureConceptSchema(env);
+  // Frontier = crates with few concept neighbors
+  const result = await env.DB.prepare(`
+    SELECT c.name, c.description, c.fan_in, c.fan_out
+    FROM crates c
+    LEFT JOIN concept_members cm ON c.name = cm.crate_name
+    WHERE cm.crate_name IS NULL OR c.fan_in = 0
+    ORDER BY c.fan_out DESC LIMIT 20`
+  ).all();
+  return json({ frontier: result.results || [] }, headers);
+}
+
+async function handleConceptIngest(request: Request, env: Env, headers: Record<string, string>): Promise<Response> {
+  await ensureConceptSchema(env);
+  const body = await request.json() as {
+    concepts?: Record<string, string[]>;
+    cross_pollination?: Array<{ a: string; b: string; similarity: number; concepts_a?: string[]; concepts_b?: string[] }>;
+  };
+  let inserted = 0;
+  if (body.concepts) {
+    for (const [concept, crates] of Object.entries(body.concepts)) {
+      for (const crateName of crates) {
+        await env.DB.prepare(`
+          INSERT OR IGNORE INTO concept_members (concept, crate_name) VALUES (?, ?)`
+        ).bind(concept, crateName).run();
+        inserted++;
+      }
+    }
+  }
+  if (body.cross_pollination) {
+    for (const pair of body.cross_pollination) {
+      await env.DB.prepare(`
+        INSERT OR REPLACE INTO cross_pollination (crate_a, crate_b, similarity, concepts_a, concepts_b)
+        VALUES (?, ?, ?, ?, ?)`
+      ).bind(pair.a, pair.b, pair.similarity, JSON.stringify(pair.concepts_a || []), JSON.stringify(pair.concepts_b || [])).run();
+    }
+  }
+  return json({ ok: true, inserted, message: `Concept data ingested` }, headers);
 }
